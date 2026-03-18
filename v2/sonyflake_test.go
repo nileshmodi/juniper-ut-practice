@@ -9,6 +9,8 @@ import (
 
 	"github.com/sony/sonyflake/v2/mock"
 	"github.com/sony/sonyflake/v2/types"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNew(t *testing.T) {
@@ -493,4 +495,248 @@ func TestCompose_ReturnsError(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestNew_ValidationEdgeCases_ReturnsExpectedErrors covers the remaining untested
+// validation branches in New: BitsSequence upper bound (> 30), BitsMachineID lower
+// bound (< 0), and a negative TimeUnit value.
+func TestNew_ValidationEdgeCases_ReturnsExpectedErrors(t *testing.T) {
+	testCases := []struct {
+		name        string
+		settings    Settings
+		expectedErr error
+	}{
+		{
+			name:        "BitsSequence 31 exceeds upper bound of 30 returns ErrInvalidBitsSequence",
+			settings:    Settings{BitsSequence: 31},
+			expectedErr: ErrInvalidBitsSequence,
+		},
+		{
+			name:        "BitsMachineID negative -1 returns ErrInvalidBitsMachineID",
+			settings:    Settings{BitsMachineID: -1},
+			expectedErr: ErrInvalidBitsMachineID,
+		},
+		{
+			name:        "negative TimeUnit returns ErrInvalidTimeUnit",
+			settings:    Settings{TimeUnit: -time.Millisecond},
+			expectedErr: ErrInvalidTimeUnit,
+		},
+	}
+
+	for _, testCase := range testCases {
+		testCase := testCase
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			actualSF, actualErr := New(testCase.settings)
+
+			require.ErrorIs(t, actualErr, testCase.expectedErr)
+			assert.Nil(t, actualSF)
+		})
+	}
+}
+
+// TestNew_CustomBitLengths_AppliesProvidedValues verifies that non-zero BitsSequence
+// and BitsMachineID settings are stored directly on the Sonyflake instance, exercising
+// the else branches that would otherwise default to the built-in constants.
+func TestNew_CustomBitLengths_AppliesProvidedValues(t *testing.T) {
+	testCases := []struct {
+		name                string
+		settings            Settings
+		expectedBitsSeq     int
+		expectedBitsMachine int
+	}{
+		{
+			name: "custom BitsSequence 4 is applied instead of default 8",
+			settings: Settings{
+				BitsSequence: 4,
+				MachineID:    func() (int, error) { return 1, nil },
+			},
+			expectedBitsSeq:     4,
+			expectedBitsMachine: defaultBitsMachine,
+		},
+		{
+			name: "custom BitsMachineID 8 is applied instead of default 16",
+			settings: Settings{
+				BitsMachineID: 8,
+				MachineID:     func() (int, error) { return 1, nil },
+			},
+			expectedBitsSeq:     defaultBitsSequence,
+			expectedBitsMachine: 8,
+		},
+	}
+
+	for _, testCase := range testCases {
+		testCase := testCase
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			actualSF, actualErr := New(testCase.settings)
+
+			require.NoError(t, actualErr)
+			require.NotNil(t, actualSF)
+			assert.Equal(t, testCase.expectedBitsSeq, actualSF.bitsSequence)
+			assert.Equal(t, testCase.expectedBitsMachine, actualSF.bitsMachine)
+		})
+	}
+}
+
+// TestCompose_NegativeInputs_ReturnsInvalidError verifies that passing a negative
+// sequence or a negative machineID to Compose returns the appropriate sentinel error,
+// exercising the lower-bound branches not covered by the existing tests.
+func TestCompose_NegativeInputs_ReturnsInvalidError(t *testing.T) {
+	composeStart := time.Now()
+	instance, instanceErr := New(Settings{StartTime: composeStart})
+	require.NoError(t, instanceErr)
+	require.NotNil(t, instance)
+
+	testCases := []struct {
+		name        string
+		sequence    int
+		machineID   int
+		expectedErr error
+	}{
+		{
+			name:        "negative sequence -1 returns ErrInvalidSequence",
+			sequence:    -1,
+			machineID:   0,
+			expectedErr: ErrInvalidSequence,
+		},
+		{
+			name:        "negative machineID -1 returns ErrInvalidMachineID",
+			sequence:    0,
+			machineID:   -1,
+			expectedErr: ErrInvalidMachineID,
+		},
+	}
+
+	for _, testCase := range testCases {
+		testCase := testCase
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, actualErr := instance.Compose(composeStart, testCase.sequence, testCase.machineID)
+
+			require.ErrorIs(t, actualErr, testCase.expectedErr)
+		})
+	}
+}
+
+// TestIsPrivateIPv4_AllRanges_ReturnsExpectedResult verifies that isPrivateIPv4 correctly
+// classifies nil, all RFC1918 private ranges, RFC3927 link-local, and public addresses,
+// including boundary values at the edges of each range.
+func TestIsPrivateIPv4_AllRanges_ReturnsExpectedResult(t *testing.T) {
+	testCases := []struct {
+		name           string
+		ip             net.IP
+		expectedResult bool
+	}{
+		{
+			name:           "nil ip returns false",
+			ip:             nil,
+			expectedResult: false,
+		},
+		{
+			name:           "10.0.0.1 class A private range returns true",
+			ip:             net.IP{10, 0, 0, 1},
+			expectedResult: true,
+		},
+		{
+			name:           "172.15.0.1 just below class B private range lower boundary returns false",
+			ip:             net.IP{172, 15, 0, 1},
+			expectedResult: false,
+		},
+		{
+			name:           "172.16.0.1 at class B private range lower boundary returns true",
+			ip:             net.IP{172, 16, 0, 1},
+			expectedResult: true,
+		},
+		{
+			name:           "172.31.0.1 at class B private range upper boundary returns true",
+			ip:             net.IP{172, 31, 0, 1},
+			expectedResult: true,
+		},
+		{
+			name:           "172.32.0.1 just above class B private range upper boundary returns false",
+			ip:             net.IP{172, 32, 0, 1},
+			expectedResult: false,
+		},
+		{
+			name:           "192.168.1.1 class C private range returns true",
+			ip:             net.IP{192, 168, 1, 1},
+			expectedResult: true,
+		},
+		{
+			name:           "192.169.1.1 outside class C private range returns false",
+			ip:             net.IP{192, 169, 1, 1},
+			expectedResult: false,
+		},
+		{
+			name:           "169.254.1.1 link-local range returns true",
+			ip:             net.IP{169, 254, 1, 1},
+			expectedResult: true,
+		},
+		{
+			name:           "169.253.1.1 outside link-local range returns false",
+			ip:             net.IP{169, 253, 1, 1},
+			expectedResult: false,
+		},
+		{
+			name:           "8.8.8.8 public ip returns false",
+			ip:             net.IP{8, 8, 8, 8},
+			expectedResult: false,
+		},
+	}
+
+	for _, testCase := range testCases {
+		testCase := testCase
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			actualResult := isPrivateIPv4(testCase.ip)
+
+			assert.Equal(t, testCase.expectedResult, actualResult)
+		})
+	}
+}
+
+// TestPrivateIPv4_NonIPNetAddress_ReturnsNoPrivateAddressError verifies that addresses
+// which are not *net.IPNet (e.g. *net.IPAddr) are silently skipped, causing
+// ErrNoPrivateAddress to be returned when no valid private address exists.
+func TestPrivateIPv4_NonIPNetAddress_ReturnsNoPrivateAddressError(t *testing.T) {
+	nonIPNetAddrs := func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPAddr{IP: net.IP{192, 168, 0, 1}}}, nil
+	}
+
+	actualIP, actualErr := privateIPv4(nonIPNetAddrs)
+
+	require.ErrorIs(t, actualErr, ErrNoPrivateAddress)
+	assert.Nil(t, actualIP)
+}
+
+// TestPrivateIPv4_LoopbackAddress_ReturnsNoPrivateAddressError verifies that loopback
+// addresses (127.x.x.x) are silently skipped, causing ErrNoPrivateAddress to be returned.
+func TestPrivateIPv4_LoopbackAddress_ReturnsNoPrivateAddressError(t *testing.T) {
+	loopbackAddrs := func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.IP{127, 0, 0, 1}, Mask: net.IPMask{255, 0, 0, 0}}}, nil
+	}
+
+	actualIP, actualErr := privateIPv4(loopbackAddrs)
+
+	require.ErrorIs(t, actualErr, ErrNoPrivateAddress)
+	assert.Nil(t, actualIP)
+}
+
+// TestPrivateIPv4_NonPrivateIPv4Address_ReturnsNoPrivateAddressError verifies that
+// a valid non-loopback IPv4 address that does not fall in any private range is skipped,
+// causing ErrNoPrivateAddress to be returned.
+func TestPrivateIPv4_NonPrivateIPv4Address_ReturnsNoPrivateAddressError(t *testing.T) {
+	publicIPAddrs := func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.IP{8, 8, 8, 8}, Mask: net.IPMask{255, 255, 255, 255}}}, nil
+	}
+
+	actualIP, actualErr := privateIPv4(publicIPAddrs)
+
+	require.ErrorIs(t, actualErr, ErrNoPrivateAddress)
+	assert.Nil(t, actualIP)
 }

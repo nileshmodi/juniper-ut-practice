@@ -1,0 +1,421 @@
+---
+alwaysApply: true
+---
+# Go Unit Testing Rules for Cursor
+
+> **Scope:** These rules govern **only the generation of unit tests**. The AI must never modify, refactor, or alter any production source file. All changes are strictly limited to `*_test.go` files and mock generation artifacts.
+
+---
+
+## 0. Non-Negotiable Constraints
+
+- **Never touch production code.** Do not edit, refactor, rename, or reformat any non-`_test.go` file under any circumstance.
+- **Never create new packages or directories** unless they are a `mocks/` folder required by mockery.
+- **Never add, remove, or change imports** in production files.
+- If a function cannot be tested without a production code change, document the limitation in a `// TODO(testability):` comment inside the test file and skip that case — do not alter production code.
+- If a test would require a live database, external API, or filesystem side effect, mock the dependency rather than hitting the real resource.
+
+---
+
+## 1. Coverage Target
+
+- **Minimum branch coverage: ≥ 80%** across every package that contains business logic.
+- Every `if`, `else`, `switch case`, `default`, early `return`, `for` loop body, and `goroutine` path must have at least one test case exercising it.
+- Packages that are purely generated code, `main.go` entry points with no logic, or proto/pb files may be excluded — document every exclusion with a comment in the test file:
+  ```go
+  // Coverage exclusion: auto-generated protobuf, no business logic.
+  ```
+- Do not write assertionless tests purely to inflate coverage numbers. A test without at least one `assert.*` or `require.*` call is considered invalid and must not be committed.
+
+---
+
+## 2. File and Package Conventions
+
+| Rule | Detail |
+|------|--------|
+| **File naming** | Test file must mirror its source file: `user_service.go` → `user_service_test.go` |
+| **Package** | Use the same package as the source file (white-box testing). Use `package foo_test` only for black-box integration-style tests, and only when explicitly requested. |
+| **Location** | Test file must live in the same directory as the source file. |
+| **One test file per source file** | Do not consolidate tests from multiple source files into one test file. |
+
+---
+
+## 3. Test Function Naming
+
+```
+TestFunctionName_StateUnderTest_ExpectedBehavior
+```
+
+Examples:
+```go
+func TestGetUser_ValidID_ReturnsUser(t *testing.T)       {}
+func TestGetUser_NotFound_ReturnsError(t *testing.T)     {}
+func TestProcessOrder_EmptyCart_ReturnsValidationError(t *testing.T) {}
+func TestCalculateDiscount_ZeroQuantity_ReturnsZero(t *testing.T)    {}
+```
+
+Rules:
+- Always start with `Test` (capital T) followed by the exact exported or unexported function name.
+- Use `_` (underscore) as the separator between the three segments.
+- Name must be human-readable and self-documenting — a failing test name alone should communicate what broke.
+- Avoid vague names like `TestCase1`, `TestHappyPath`, or `TestError`.
+
+---
+
+## 4. Table-Driven Test Structure
+
+All tests with more than one input scenario **must** use the table-driven pattern. This is the canonical Go testing style.
+
+```go
+func TestDivide_MultipleScenarios(t *testing.T) {
+    type inputArgs struct {
+        dividend float64
+        divisor  float64
+    }
+
+    testCases := []struct {
+        name            string
+        input           inputArgs
+        expectedResult  float64
+        expectedErr     error
+    }{
+        {
+            name:           "positive dividend and divisor returns correct quotient",
+            input:          inputArgs{dividend: 10, divisor: 2},
+            expectedResult: 5,
+            expectedErr:    nil,
+        },
+        {
+            name:           "division by zero returns error",
+            input:          inputArgs{dividend: 10, divisor: 0},
+            expectedResult: 0,
+            expectedErr:    ErrDivisionByZero,
+        },
+        {
+            name:           "negative dividend returns negative quotient",
+            input:          inputArgs{dividend: -9, divisor: 3},
+            expectedResult: -3,
+            expectedErr:    nil,
+        },
+    }
+
+    for _, testCase := range testCases {
+        testCase := testCase // capture loop variable for parallel safety
+        t.Run(testCase.name, func(t *testing.T) {
+            t.Parallel()
+
+            actualResult, actualErr := Divide(testCase.input.dividend, testCase.input.divisor)
+
+            require.Equal(t, testCase.expectedErr, actualErr)
+            assert.InDelta(t, testCase.expectedResult, actualResult, 0.001)
+        })
+    }
+}
+```
+
+Mandatory table fields:
+- `name string` — descriptive sentence, written in plain English, lower-case, stating the scenario.
+- Input field(s) — named after what they represent, not generic names like `input` alone when there are multiple parameters.
+- Expected output field(s) — prefixed with `expected`.
+
+---
+
+## 5. Variable Naming Inside Tests
+
+Clean, descriptive variable names are mandatory. The following naming conventions apply to all test code:
+
+| Variable Role | Convention | Example |
+|---------------|------------|---------|
+| Test case collection | `testCases` | `testCases := []struct{...}{}` |
+| Loop variable | `testCase` | `for _, testCase := range testCases` |
+| Actual/real result | `actual<Type>` | `actualUser`, `actualErr`, `actualCount` |
+| Expected result | `expected<Type>` | `expectedUser`, `expectedErr`, `expectedCount` |
+| Mock object | `mock<Interface>` | `mockUserRepository`, `mockPaymentGateway` |
+| Context | `ctx` | standard, acceptable short form |
+| Test helper | descriptive noun | `fakeOrder`, `stubHTTPServer`, `seedDatabase` |
+| Anonymous struct fields | spelled-out names | `dividend`, `divisor` — not `a`, `b`, `x`, `y` |
+
+Forbidden variable names inside test functions: `res`, `got`, `tmp`, `v`, `i` (except as the canonical loop index), `r`, `w` (except in HTTP handler tests where `r` is `*http.Request` and `w` is `http.ResponseWriter`).
+
+---
+
+## 6. Assertions — testify Required
+
+Always import and use `github.com/stretchr/testify`:
+
+```go
+import (
+    "testing"
+    "github.com/stretchr/testify/assert"
+    "github.com/stretchr/testify/require"
+)
+```
+
+**Use `require` for fatal/blocking checks** (if this fails, the rest of the test is meaningless):
+```go
+require.NoError(t, actualErr)          // stop if there's an unexpected error
+require.NotNil(t, actualUser)          // stop if the object we're about to dereference is nil
+```
+
+**Use `assert` for non-fatal checks** (let the test continue to collect all failures):
+```go
+assert.Equal(t, expectedStatus, actualStatus)
+assert.Equal(t, expectedUserID, actualUser.ID)
+assert.True(t, actualUser.IsActive)
+assert.ElementsMatch(t, expectedTags, actualTags)
+assert.WithinDuration(t, expectedCreatedAt, actualCreatedAt, time.Second)
+```
+
+Rules:
+- Always pass arguments as `(t, expected, actual, ...)` — expected value comes before actual.
+- Never use bare `if actual != expected { t.Errorf(...) }` when testify is available.
+- Never write a test function that has zero assertions — this is an assertionless test and is prohibited.
+- For error checks, always assert the specific error or `nil`; never use `assert.Error` alone without also checking the error value when the error type is known.
+
+---
+
+## 7. Mocking
+
+### 7.1 Interfaces Only
+
+Go mocks can only be created for interfaces. If a dependency is a concrete type with no interface, document this in a `// TODO(testability):` comment. Do not create wrapper interfaces in production code — that would violate Rule 0.
+
+### 7.2 Use mockery
+
+Generate mocks with [mockery](https://github.com/vektra/mockery):
+
+```bash
+mockery --dir=<path/to/interface/file> --name=<InterfaceName> --output=mocks
+```
+
+Or via `go:generate` already present in the source (run `go generate ./...` and commit the output).
+
+Mocks are committed to the repository under `mocks/` alongside the package they belong to.
+
+### 7.3 Mock Usage Pattern
+
+```go
+func TestOrderService_PlaceOrder_InsufficientStock_ReturnsError(t *testing.T) {
+    mockInventoryRepository := new(mocks.InventoryRepository)
+    mockPaymentGateway       := new(mocks.PaymentGateway)
+
+    mockInventoryRepository.
+        On("CheckStock", mock.AnythingOfType("string"), 5).
+        Return(0, ErrInsufficientStock)
+
+    orderService := NewOrderService(mockInventoryRepository, mockPaymentGateway)
+
+    actualOrder, actualErr := orderService.PlaceOrder(context.Background(), "SKU-001", 5)
+
+    require.ErrorIs(t, actualErr, ErrInsufficientStock)
+    assert.Nil(t, actualOrder)
+    mockInventoryRepository.AssertExpectations(t)
+    mockPaymentGateway.AssertNotCalled(t, "Charge", mock.Anything)
+}
+```
+
+Rules:
+- Always call `mock<Name>.AssertExpectations(t)` at the end of every test that sets up mock expectations.
+- Use `AssertNotCalled` to verify that side-effecting dependencies (payments, emails, writes) were not invoked on error paths.
+- Never share a mock instance across table-driven sub-tests — create a fresh mock per `t.Run` closure.
+
+### 7.4 HTTP Mocking
+
+Use Go's built-in `net/http/httptest` package for mocking HTTP dependencies:
+
+```go
+stubHTTPServer := httptest.NewServer(http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
+    responseWriter.WriteHeader(http.StatusOK)
+    responseWriter.Write([]byte(`{"id":"123","status":"active"}`))
+}))
+defer stubHTTPServer.Close()
+```
+
+---
+
+## 8. Branch Coverage Checklist
+
+For every function under test, explicitly write test cases covering:
+
+- [ ] **Happy path** — valid inputs, expected successful output.
+- [ ] **All `if` branches** — both the `true` and `false` (or `else`) arms.
+- [ ] **All `switch` cases** — every `case:` and the `default:` branch.
+- [ ] **Nil / zero-value inputs** — `nil` pointer, empty string, `0`, empty slice.
+- [ ] **Boundary values** — minimum, maximum, and one-past-boundary inputs.
+- [ ] **Error returns** — every distinct `return ..., err` path must be exercised.
+- [ ] **Early returns** — any guard clause `if err != nil { return }` or `if x == nil { return }`.
+- [ ] **Loop body** — at least one test where the loop body executes, and one where it does not.
+- [ ] **Goroutine / concurrency** — test with the `-race` flag for any function spawning goroutines.
+
+Run coverage locally to confirm before declaring tests complete:
+
+```bash
+go test -race -covermode=atomic -coverprofile=coverage.out ./...
+go tool cover -func=coverage.out
+go tool cover -html=coverage.out   # visual inspection of uncovered branches (red = uncovered)
+```
+
+The `atomic` cover mode is required whenever the code under test uses goroutines.
+
+---
+
+## 9. Parallel Tests
+
+- Always call `t.Parallel()` inside each `t.Run` sub-test when sub-tests are independent.
+- **Never** call `t.Parallel()` at the top-level test function level if the test owns a shared resource (e.g., a single mock server or database connection).
+- Capture loop variables before entering a parallel sub-test:
+  ```go
+  for _, testCase := range testCases {
+      testCase := testCase // mandatory re-declaration for parallel safety
+      t.Run(testCase.name, func(t *testing.T) {
+          t.Parallel()
+          // ...
+      })
+  }
+  ```
+
+---
+
+## 10. Test Setup and Teardown
+
+Use `t.Cleanup` for teardown — it is always called even if the test panics:
+
+```go
+func TestWithDatabase(t *testing.T) {
+    seedDatabase(t)
+    t.Cleanup(func() {
+        cleanDatabase(t)
+    })
+    // ...
+}
+```
+
+Use `TestMain` only when package-level setup/teardown is genuinely needed (e.g., starting a shared stub server):
+
+```go
+func TestMain(mainTestSuite *testing.M) {
+    // package-level setup
+    exitCode := mainTestSuite.Run()
+    // package-level teardown
+    os.Exit(exitCode)
+}
+```
+
+---
+
+## 11. Separating Unit Tests from Integration Tests
+
+Tag integration tests so they can be skipped during fast unit-test runs:
+
+```go
+func TestOrderRepository_FindByID_IntegrationWithDatabase(t *testing.T) {
+    if testing.Short() {
+        t.Skip("skipping integration test in short mode")
+    }
+    // ...
+}
+```
+
+Run only unit tests:
+```bash
+go test -short ./...
+```
+
+Run all tests including integration:
+```bash
+go test ./...
+```
+
+---
+
+## 12. Forbidden Patterns
+
+The following patterns must never appear in generated test files:
+
+| Forbidden | Reason | Alternative |
+|-----------|--------|-------------|
+| `t.Log(...)` as the only statement | Assertionless test | Add `assert.*` calls |
+| `_ = someFunction()` | Result discarded, nothing asserted | Assign to `actualResult` and assert |
+| `if err != nil { t.Fatal(err) }` without checking error value | Masks which error occurred | Use `require.NoError(t, actualErr)` or `require.ErrorIs(t, actualErr, ErrExpected)` |
+| Hard-coded `time.Sleep` in tests | Flaky, slow | Use channels, `sync.WaitGroup`, or `assert.Eventually` |
+| Global mutable state shared between tests | Race conditions | Create state inside each test or sub-test |
+| Nested `TestXxx` inside another `TestXxx` | Not a valid Go test function pattern | Use `t.Run` for sub-tests |
+| Magic numbers without explanation | Unreadable | Use named constants or inline comments |
+| `fmt.Println` for test debugging | Not captured by `go test` | Use `t.Logf(...)` |
+
+---
+
+## 13. Test Documentation
+
+Every test function must have a one-line comment immediately above it explaining intent when the function name alone is insufficient:
+
+```go
+// TestCalculateTax_ExemptCategory verifies that tax-exempt product categories
+// always return a zero tax amount regardless of price.
+func TestCalculateTax_ExemptCategory_ReturnsZeroTax(t *testing.T) {
+```
+
+Sub-test `name` fields serve as inline documentation — write them as complete sentences:
+```go
+// Good
+name: "order with expired coupon returns discount-not-applicable error"
+
+// Bad
+name: "expired coupon"
+name: "test3"
+```
+
+---
+
+## 14. Running Tests — Standard Commands Reference
+
+```bash
+# Run all tests
+go test ./...
+
+# Run with verbose output
+go test -v ./...
+
+# Run a specific test function
+go test -v -run TestFunctionName ./path/to/package
+
+# Run a specific sub-test
+go test -v -run "TestFunctionName/sub_test_name" ./path/to/package
+
+# Run with race detector (mandatory for concurrent code)
+go test -race ./...
+
+# Run with branch coverage profile
+go test -race -covermode=atomic -coverprofile=coverage.out ./...
+
+# View coverage summary per function
+go tool cover -func=coverage.out
+
+# View coverage as HTML (identify red/uncovered branches visually)
+go tool cover -html=coverage.out
+
+# Run only unit tests (skip integration tests)
+go test -short ./...
+
+# Regenerate all mocks
+go generate ./...
+```
+
+---
+
+## 15. Quick Reference Checklist Before Finalizing Any Test File
+
+- [ ] No production source file was modified.
+- [ ] Test file is named `<source_file>_test.go` and lives in the same directory.
+- [ ] Every test function follows the `TestName_State_Expected` naming pattern.
+- [ ] All multi-scenario tests use the table-driven pattern with a `name` field.
+- [ ] Every variable is descriptively named (`actualErr`, `expectedUser`, `mockPaymentGateway`).
+- [ ] Every test has at least one `assert.*` or `require.*` call.
+- [ ] `require` is used for blocking checks; `assert` is used for non-fatal checks.
+- [ ] All mock expectations are verified with `AssertExpectations(t)`.
+- [ ] Loop variables are re-declared inside parallel sub-tests.
+- [ ] `t.Cleanup` is used for teardown, not `defer` at the top level.
+- [ ] Coverage for all `if`/`else`, `switch`, early returns, and error paths is present.
+- [ ] `go test -race ./...` passes with no detected race conditions.
+- [ ] `go tool cover -func=coverage.out` shows ≥ 80% for the modified packages.
+- [ ] Integration tests are guarded with `testing.Short()` skip.
