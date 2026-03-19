@@ -1,0 +1,301 @@
+---
+description: "Strict rules for writing Go unit tests. Auto-applied when reading, writing, or editing any .go file."
+globs: ["**/*.go"]
+alwaysApply: false
+---
+
+# Go Unit Test Rules
+
+## 0. Non-Negotiable Constraints
+
+- **Never modify production code.** Only `*_test.go` files and `mocks/` directories may be changed.
+- **No new packages or directories** except a `mocks/` folder required by mockery.
+- If a branch cannot be tested without a production change → add `// TODO(testability):` comment in the test file and skip the case.
+- Every test must have ≥ 1 `assert.*` or `require.*` call. Assertionless tests are invalid.
+- Never hit live databases, real external APIs, or real filesystems — mock every external dependency.
+
+---
+
+## 1. File and Package Conventions
+
+| Rule | Detail |
+|---|---|
+| **File naming** | Mirror the source: `user_service.go` → `user_service_test.go` |
+| **Package** | Same package as source (white-box). Use `package foo_test` only for explicitly requested black-box tests. |
+| **Location** | Same directory as the source file. |
+| **One-to-one** | One test file per source file — never consolidate multiple sources into one test file. |
+
+---
+
+## 2. Test Function Naming
+
+Pattern: **`TestFunctionName_StateUnderTest_ExpectedBehavior`**
+
+```go
+// ✅ Correct — name alone tells you exactly what broke
+func TestGetUser_ValidID_ReturnsUser(t *testing.T)                     {}
+func TestGetUser_RepositoryReturnsError_PropagatesError(t *testing.T)  {}
+func TestApplyDiscount_NegativePrice_ReturnsErrNegativePrice(t *testing.T) {}
+func TestProcessOrder_EmptyCart_ReturnsValidationError(t *testing.T)   {}
+
+// ❌ Wrong — vague, uninformative
+func TestCase1(t *testing.T)      {}
+func TestHappyPath(t *testing.T)  {}
+func TestError(t *testing.T)      {}
+```
+
+---
+
+## 3. Table-Driven Tests — Mandatory for ≥ 2 Scenarios
+
+```go
+func TestCalculateDiscount_AllBranches(t *testing.T) {
+    testCases := []struct {
+        name           string
+        price          float64
+        quantity       int
+        tier           CustomerTier
+        expectedResult float64
+        expectedErr    error
+    }{
+        {
+            name:           "standard tier small quantity applies zero discount",
+            price:          100.0, quantity: 2, tier: TierStandard,
+            expectedResult: 200.0, expectedErr: nil,
+        },
+        {
+            name:           "premium tier bulk quantity applies combined fifteen percent discount",
+            price:          50.0, quantity: 100, tier: TierPremium,
+            expectedResult: 4250.0, expectedErr: nil,
+        },
+        {
+            name:           "negative price returns ErrNegativePrice",
+            price:          -1.0, quantity: 1, tier: TierStandard,
+            expectedResult: 0, expectedErr: ErrNegativePrice,
+        },
+        {
+            name:           "unknown tier returns ErrUnknownTier",
+            price:          100.0, quantity: 1, tier: "invalid",
+            expectedResult: 0, expectedErr: ErrUnknownTier,
+        },
+    }
+
+    for _, testCase := range testCases {
+        testCase := testCase // capture loop variable — mandatory for parallel safety
+        t.Run(testCase.name, func(t *testing.T) {
+            t.Parallel()
+
+            actualResult, actualErr := CalculateDiscount(testCase.price, testCase.quantity, testCase.tier)
+
+            require.Equal(t, testCase.expectedErr, actualErr)
+            assert.InDelta(t, testCase.expectedResult, actualResult, 0.001)
+        })
+    }
+}
+```
+
+**Mandatory fields:** `name string` (full English sentence), descriptive input fields, `expected<Type>` output fields.
+
+**Sub-test name rules:**
+```
+✅ "order with expired coupon returns discount-not-applicable error"
+✅ "nil user pointer returns ErrUserNotFound"
+❌ "expired coupon"
+❌ "test3"
+❌ "error case"
+```
+
+---
+
+## 4. Variable Naming
+
+| Role | Convention | Example |
+|---|---|---|
+| Test case collection | `testCases` | `testCases := []struct{...}{}` |
+| Loop variable | `testCase` | `for _, testCase := range testCases` |
+| Actual result | `actual<Type>` | `actualUser`, `actualErr`, `actualCount` |
+| Expected result | `expected<Type>` | `expectedUser`, `expectedErr`, `expectedCount` |
+| Mock | `mock<Interface>` | `mockUserRepo`, `mockPaymentGateway` |
+| HTTP stub | descriptive noun | `stubHTTPServer`, `stubTransport` |
+
+**Forbidden inside test functions:** `res`, `got`, `tmp`, `v`, `i` (except canonical loop index), `r`, `w` (except HTTP handler tests).
+
+---
+
+## 5. Assertions — testify Required
+
+```go
+import (
+    "github.com/stretchr/testify/assert"
+    "github.com/stretchr/testify/require"
+)
+```
+
+| Use | When | Example |
+|---|---|---|
+| `require.*` | Blocking — test is meaningless if this fails | Nil deref guard, unexpected error check |
+| `assert.*` | Non-fatal — collect all failures in one run | Field value checks, status checks |
+
+```go
+// ✅ Blocking — stops immediately, prevents nil dereference crash
+require.NoError(t, actualErr)
+require.NotNil(t, actualUser)
+require.ErrorIs(t, actualErr, ErrNotFound)
+
+// ✅ Non-fatal — continues collecting all assertion failures
+assert.Equal(t, expectedID, actualUser.ID)
+assert.Equal(t, expectedStatus, actualOrder.Status)
+assert.True(t, actualUser.IsActive)
+assert.ElementsMatch(t, expectedTags, actualTags)
+assert.WithinDuration(t, expectedCreatedAt, actualCreatedAt, time.Second)
+
+// ✅ Always: expected before actual
+assert.Equal(t, expectedValue, actualValue)  // (t, expected, actual)
+
+// ❌ Wrong — reversed arguments
+assert.Equal(t, actualValue, expectedValue)
+
+// ❌ Wrong — bare if instead of testify
+if actualErr != nil { t.Errorf("unexpected error: %v", actualErr) }
+
+// ❌ Wrong — assert.Error alone when error type is known
+assert.Error(t, actualErr)
+// ✅ Right — assert the specific error
+require.ErrorIs(t, actualErr, ErrSpecific)
+```
+
+---
+
+## 6. Mocking
+
+### 6.1 Interfaces only
+Concrete types with no interface are not mockable. Document with `// TODO(testability):` — never wrap in a new interface in production code.
+
+### 6.2 Generate with mockery
+```bash
+mockery --dir=<path/to/interface> --name=<InterfaceName> --output=mocks
+```
+Commit generated mocks under `mocks/` alongside the package they belong to.
+
+### 6.3 Mock usage pattern
+```go
+func TestOrderService_PlaceOrder_InsufficientStock_ReturnsError(t *testing.T) {
+    mockInventoryRepo  := new(mocks.InventoryRepository)
+    mockPaymentGateway := new(mocks.PaymentGateway)
+
+    mockInventoryRepo.
+        On("CheckStock", mock.AnythingOfType("string"), 5).
+        Return(0, ErrInsufficientStock)
+
+    svc := NewOrderService(mockInventoryRepo, mockPaymentGateway)
+
+    actualOrder, actualErr := svc.PlaceOrder(context.Background(), "SKU-001", 5)
+
+    require.ErrorIs(t, actualErr, ErrInsufficientStock)
+    assert.Nil(t, actualOrder)
+    mockInventoryRepo.AssertExpectations(t)                              // verify all .On() calls were made
+    mockPaymentGateway.AssertNotCalled(t, "Charge", mock.Anything)      // side-effect guard on error path
+}
+```
+
+**Rules:**
+- `AssertExpectations(t)` at the end of every test that sets up `.On(...)`.
+- `AssertNotCalled` on payment, email, write mocks on every error path.
+- Never share a mock instance across `t.Run` closures — create a fresh mock per sub-test.
+
+### 6.4 HTTP mocking — override `http.DefaultTransport`
+```go
+// stubRoundTripper intercepts outbound HTTP — no real network call made.
+type stubRoundTripper struct {
+    response     *http.Response
+    roundTripErr error
+}
+func (s *stubRoundTripper) RoundTrip(_ *http.Request) (*http.Response, error) {
+    if s.roundTripErr != nil { return nil, s.roundTripErr }
+    return s.response, nil
+}
+
+// overrideDefaultTransport swaps the global transport for the duration of one test.
+// NEVER call t.Parallel() in tests that use this — http.DefaultTransport is a shared global.
+func overrideDefaultTransport(t *testing.T, stub http.RoundTripper) {
+    t.Helper()
+    original := http.DefaultTransport
+    http.DefaultTransport = stub
+    t.Cleanup(func() { http.DefaultTransport = original })
+}
+```
+
+### 6.5 httptest server (alternative to transport override)
+```go
+stubServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+    w.WriteHeader(http.StatusOK)
+    w.Write([]byte(`{"id":"123","status":"active"}`))
+}))
+defer stubServer.Close()
+// Pass stubServer.URL to the function under test.
+```
+
+---
+
+## 7. Parallel Tests
+
+```go
+for _, testCase := range testCases {
+    testCase := testCase          // mandatory re-declaration — prevents loop variable closure bug
+    t.Run(testCase.name, func(t *testing.T) {
+        t.Parallel()              // always parallel when sub-tests are independent
+        // ...
+    })
+}
+```
+
+**Never** call `t.Parallel()` at the top-level test function if the test mutates a shared global (e.g., `http.DefaultTransport`, package-level vars).
+
+---
+
+## 8. Setup and Teardown
+
+```go
+// t.Cleanup — always called, even on panic. Preferred over bare defer.
+func TestWithExternalResource(t *testing.T) {
+    resource := setupResource(t)
+    t.Cleanup(func() { resource.Close() })
+    // ...
+}
+
+// TestMain — only for genuine package-level setup (shared stub server, DB seed).
+func TestMain(m *testing.M) {
+    // package-level setup here
+    os.Exit(m.Run())
+}
+```
+
+---
+
+## 9. Integration Test Tagging
+
+```go
+// Integration tests must be skippable in short mode so unit-test runs stay fast.
+func TestRepository_FindByID_IntegrationWithDatabase(t *testing.T) {
+    if testing.Short() {
+        t.Skip("skipping integration test in short mode")
+    }
+    // ...
+}
+```
+
+---
+
+## 10. Forbidden Patterns
+
+| ❌ Forbidden | Reason | ✅ Alternative |
+|---|---|---|
+| `t.Log(...)` as only statement | Assertionless test | Add `assert.*` |
+| `_ = someFunc()` | Result discarded, nothing validated | `actualResult := someFunc(); assert.Equal(...)` |
+| `if err != nil { t.Fatal(err) }` | Hides which error occurred | `require.NoError(t, actualErr)` or `require.ErrorIs` |
+| `time.Sleep` | Flaky, slow | Channels, `sync.WaitGroup`, `assert.Eventually` |
+| Global mutable state shared between tests | Race condition | Create fresh state per test / sub-test |
+| Nested `TestXxx` inside `TestXxx` | Not valid Go test pattern | Use `t.Run` for sub-tests |
+| Magic numbers without explanation | Unreadable | Named constant or inline comment |
+| `fmt.Println` for debug output | Not captured by `go test` | `t.Logf(...)` |
+| `assert.Error(t, err)` alone when error type is known | Does not validate which error | `require.ErrorIs(t, actualErr, ErrExpected)` |

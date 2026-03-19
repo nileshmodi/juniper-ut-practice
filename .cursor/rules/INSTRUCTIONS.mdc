@@ -1,0 +1,126 @@
+---
+description: "What-to-test guidelines and branch coverage strategy. Auto-applied when writing, reviewing, or planning test cases, and when generating or interpreting branch coverage reports."
+globs: ["**/*_test.go"]
+alwaysApply: false
+---
+
+# Test Coverage Instructions
+
+## Goal
+Achieve **≥ 80% branch coverage** across all business-logic packages using three complementary tools.
+
+## Tool Responsibilities
+
+| Tool | Covers | Gap it fills |
+|---|---|---|
+| `go tool cover` | `if/else` arms, early returns, loop bodies, error-path blocks | Statement-level proxy for branch coverage |
+| `gobco` | Each boolean sub-expression in `&&` / `\|\|` conditions — TRUE and FALSE independently | Compound condition gaps missed by `go tool cover` |
+| `exhaustive` linter | Every `case` arm on typed-enum `switch` statements | Switch case gaps (static — no test run needed) |
+
+No single tool covers all branch types. All three must be run together for a complete picture.
+
+---
+
+## Coverage Workflow
+
+```
+Phase 1 — Baseline
+  Run all three tools against the existing code (before writing any new tests).
+  Record which branches, conditions, and switch arms are uncovered.
+  This is the gap list that drives test implementation.
+
+Phase 2 — Implementation
+  Write tests to close every identified gap (follow rule.mdc for how).
+  Re-run tools incrementally to confirm gaps are closing.
+
+Phase 3 — Final Report
+  After all tests are written, run all three tools again.
+  Confirm ≥ 80% is achieved across every business-logic package.
+  Save the output as the final coverage artefact.
+```
+
+> For the exact manual commands for each phase, refer to `TEST_README.md`.
+
+---
+
+## What to Test — Per Construct
+
+### `if` / `else` / early return
+- TRUE arm: condition holds → body executes.
+- FALSE arm: condition does not hold → body is skipped.
+- Every distinct `return ..., err` line needs its own test case.
+- Guard clauses (`if x == nil { return }`) are early returns — both arms required.
+
+### `switch` / `case`
+- Every named `case` arm must be entered at least once.
+- `default:` arm must be entered at least once.
+- A `case` that is never entered = `exhaustive` linter warning = must be resolved.
+- Do not rely on `default:` to satisfy exhaustion; every value needs an explicit case.
+
+### `for` / `range` loops
+- At least one test where the loop body executes (non-empty collection, positive count).
+- At least one test where the loop body never executes (empty slice / zero iterations).
+
+### Compound boolean conditions (`&&`, `||`)
+- Each operand must independently evaluate to TRUE and FALSE at least once.
+- Example — `if a && b`:
+  - `(true, true)` → body entered
+  - `(false, _)` → body skipped due to `a`
+  - `(true, false)` → body skipped due to `b`
+- `go tool cover` treats the whole condition as one block; `gobco` catches the per-operand gaps.
+
+### Error paths
+- Every function returning `error` requires:
+  - One test where `error` is `nil` (happy path).
+  - One test per distinct non-`nil` error return.
+- Error propagation (`return 0, err` from a called function) is a branch — test it.
+
+### Nil / zero-value inputs
+- `nil` pointer, `""` empty string, `0`, empty slice — each is a boundary worth a test case.
+
+### Boundary values
+- Minimum valid, maximum valid, one-past-each-boundary.
+
+### Goroutines / concurrency
+- Any function that spawns goroutines must be tested with the `-race` flag.
+- Use `sync.WaitGroup`, channels, or `assert.Eventually` — never `time.Sleep`.
+
+---
+
+## Include / Exclude
+
+| Include | Exclude |
+|---|---|
+| All hand-written business logic | `main()` entry points with no logic |
+| Utility / helper packages (AWS, HTTP clients, etc.) | Auto-generated code (proto, pb, mocks) |
+| Error handling and integration glue code | Pure interface / type definition files |
+| Any function with ≥ 1 branch | `example/` demo packages |
+
+Document every excluded package with a comment in the test file:
+```go
+// Coverage exclusion: <reason — e.g., auto-generated protobuf, no business logic>
+```
+
+Document every untestable branch:
+```go
+// TODO(testability): <function>/<branch> cannot be tested without injecting
+// <dependency>. Production code change required to make this testable.
+```
+
+---
+
+## Branch Coverage Checklist (per function)
+
+Before declaring a function fully tested, verify:
+
+- [ ] Happy path — valid inputs, successful output asserted.
+- [ ] All `if` TRUE arms exercised.
+- [ ] All `if` FALSE / `else` arms exercised.
+- [ ] All `switch case` arms entered (including `default`).
+- [ ] Nil / zero-value inputs tested.
+- [ ] Boundary values tested (min, max, one-past-boundary).
+- [ ] Every distinct error return path tested.
+- [ ] Loop with zero iterations tested.
+- [ ] Loop with one or more iterations tested.
+- [ ] Each `&&` / `||` operand independently TRUE and FALSE.
+- [ ] Goroutine paths tested with `-race` flag.
