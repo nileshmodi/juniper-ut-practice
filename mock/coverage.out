@@ -1,7 +1,0 @@
-mode: atomic
-github.com/sony/sonyflake/mock/mock.go:13.57,17.36 3 1
-github.com/sony/sonyflake/mock/mock.go:17.36,19.3 1 1
-github.com/sony/sonyflake/mock/mock.go:23.54,24.36 1 1
-github.com/sony/sonyflake/mock/mock.go:24.36,26.3 1 1
-github.com/sony/sonyflake/mock/mock.go:30.50,31.36 1 1
-github.com/sony/sonyflake/mock/mock.go:31.36,33.3 1 1
